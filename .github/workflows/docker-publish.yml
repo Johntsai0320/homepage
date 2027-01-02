@@ -45,6 +45,36 @@ jobs:
       - name: Install PyYAML for manifest validation
         run: python3 -m pip install --quiet pyyaml
 
+      - name: Check for sensitive files
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          raw = subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8", errors="surrogateescape")
+          files = [f for f in raw.split("\0") if f]
+          allow_env_re = re.compile(r"(^|/)\.env\.(example|sample|template)$")
+          deny_env_re = re.compile(r"(^|/)\.env(\.|$)")
+          deny_ext_re = re.compile(r"\.(pem|key)$")
+          bad = []
+          for f in files:
+              f_norm = f.replace("\\", "/").lower()
+              base = os.path.basename(f_norm)
+              is_env = bool(deny_env_re.search(f_norm)) and not bool(allow_env_re.search(f_norm))
+              is_secret_name = base in {"cookies.txt", "allcookie.txt"}
+              is_secret_ext = bool(deny_ext_re.search(f_norm))
+              is_runtime_dir = f_norm.startswith("config/logs/")
+              if is_env or is_secret_name or is_secret_ext or is_runtime_dir:
+                  bad.append(f)
+          if bad:
+              sys.exit(f"ERROR: Sensitive or runtime files tracked in git: {sorted(bad)}")
+          print("OK: 0 sensitive files tracked")
+          PY
+
+      - name: Syntax check entrypoint and tests
+        run: |
+          sh -n docker-entrypoint-nas.sh
+          python3 -m compileall -q tests
+
       - name: Run config & entrypoint unit tests
         run: python3 -m unittest discover -s tests -v
 
