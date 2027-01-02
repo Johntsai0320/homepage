@@ -10,9 +10,15 @@ on:
       - 'main'
     tags:
       - 'v*'
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
   pull_request:
     branches:
       - 'main'
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
   workflow_dispatch:
 
 permissions:
@@ -39,12 +45,50 @@ jobs:
       - name: Install PyYAML for manifest validation
         run: python3 -m pip install --quiet pyyaml
 
+      - name: Check for sensitive files
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          raw = subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8", errors="surrogateescape")
+          files = [f for f in raw.split("\0") if f]
+          allow_env_re = re.compile(r"(^|/)\.env\.(example|sample|template)$")
+          deny_env_re = re.compile(r"(^|/)\.env(\.|$)")
+          deny_ext_re = re.compile(r"\.(pem|key)$")
+          bad = []
+          for f in files:
+              f_norm = f.replace("\\", "/").lower()
+              base = os.path.basename(f_norm)
+              is_env = bool(deny_env_re.search(f_norm)) and not bool(allow_env_re.search(f_norm))
+              is_secret_name = base in {"cookies.txt", "allcookie.txt"}
+              is_secret_ext = bool(deny_ext_re.search(f_norm))
+              is_runtime_dir = f_norm.startswith("config/logs/")
+              if is_env or is_secret_name or is_secret_ext or is_runtime_dir:
+                  bad.append(f)
+          if bad:
+              sys.exit(f"ERROR: Sensitive or runtime files tracked in git: {sorted(bad)}")
+          print("OK: 0 sensitive files tracked")
+          PY
+
+      - name: Syntax check entrypoint and tests
+        run: |
+          sh -n docker-entrypoint-nas.sh
+          python3 -m compileall -q tests
+
       - name: Run config & entrypoint unit tests
         run: python3 -m unittest discover -s tests -v
 
+  # 與 verify 平行執行：真實容器煙霧測試（使用 Buildx GHA cache 加速本機建置）
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
       - name: Build local test image and smoke test container
         run: |
-          docker build -t nas-homepage-test:ci .
+          docker buildx build --load --cache-from type=gha,scope=smoke --cache-to type=gha,mode=max,scope=smoke -t nas-homepage-test:ci .
 
           TMP_CFG="$(mktemp -d)"
           chmod 755 "$TMP_CFG"
@@ -59,11 +103,11 @@ jobs:
 
           trap 'docker logs homepage-smoke || true; docker rm -f homepage-smoke || true; rm -rf "$TMP_CFG"' EXIT
 
-          for i in $(seq 1 30); do
+          for i in $(seq 1 120); do
             if curl -fsS http://127.0.0.1:13010/api/healthcheck >/dev/null 2>&1; then
               break
             fi
-            sleep 1
+            sleep 0.25
           done
 
           curl -fsS http://127.0.0.1:13010/api/healthcheck
@@ -76,16 +120,16 @@ jobs:
           # 確認關閉 AUTO_SYNC_GITHUB 時重啟不會覆蓋使用者自訂設定
           echo "# user-customized" >> "$TMP_CFG/settings.yaml"
           docker restart homepage-smoke
-          for i in $(seq 1 30); do
+          for i in $(seq 1 120); do
             if curl -fsS http://127.0.0.1:13010/api/healthcheck >/dev/null 2>&1; then
               break
             fi
-            sleep 1
+            sleep 0.25
           done
           grep -q "# user-customized" "$TMP_CFG/settings.yaml"
 
   build:
-    needs: verify
+    needs: [verify, smoke]
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
@@ -122,8 +166,8 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.platform }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
+          cache-from: type=gha,scope=build-${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=build-${{ matrix.platform }}
           outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Export digest
